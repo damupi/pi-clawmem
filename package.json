@@ -1,0 +1,15 @@
+{
+  "name": "pi-clawmem",
+  "version": "0.1.0",
+  "description": "Pi extension that wires ClawMem's on-device memory layer into pi's coding agent.",
+  "license": "MIT",
+  "type": "module",
+  "pi": {
+    "extensions": ["./src/index.ts"]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  },
+  "dependencies": {}
+}
