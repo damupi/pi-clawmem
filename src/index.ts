@@ -50,7 +50,8 @@ async function runExtractors(ctx: ExtensionContext): Promise<void> {
 }
 
 export default function (pi: ExtensionAPI) {
-  let bootstrapContext = "";
+  let bootstrapPending = false;
+  let curatorPending = false;
   let extractionInFlight: Promise<void> | undefined;
 
   pi.registerEntryRenderer("clawmem-recall-result", (entry, _options, theme) => {
@@ -60,46 +61,65 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("session_start", async (event, ctx) => {
-    bootstrapContext = "";
+    // Defer bootstrap until the first prompt, when the system prompt is available.
+    // This avoids running and logging hooks whose output would be discarded when
+    // another harness integration has already supplied startup memory.
+    bootstrapPending = event.reason !== "reload";
+    curatorPending = bootstrapPending;
 
     const health = await runClawMem(["status"], { timeoutMs: 8_000 });
     ctx.ui.setStatus("clawmem", health.ok ? "memory: ok" : "memory: degraded");
     if (!health.ok) {
       ctx.ui.notify("ClawMem status check failed. Run /clawmem-doctor for details.", "warning");
     }
-
-    // Reloading an existing session should not re-inject bootstrap context.
-    if (event.reason === "reload") return;
-
-    const input = hookInput(ctx, { hook_event_name: "SessionStart" });
-    const [bootstrap, curator] = await Promise.all([
-      runHook("session-bootstrap", input, { timeoutMs: 12_000 }),
-      runHook("curator-nudge", input, { timeoutMs: 8_000 }),
-    ]);
-    bootstrapContext = compactContext([hookContext(bootstrap), hookContext(curator)]);
   });
 
   pi.on("before_agent_start", async (event, ctx) => {
-    const surfaced = await runHook(
-      "context-surfacing",
-      hookInput(ctx, {
-        hook_event_name: "UserPromptSubmit",
-        prompt: event.prompt,
-      }),
-      { signal: ctx.signal, timeoutMs: 12_000 },
-    );
-
-    // Some harnesses already inject bootstrap memory into the system prompt.
-    // Keep prompt-aware surfacing, but avoid duplicating that bootstrap block.
     const bootstrapAlreadyPresent =
       event.systemPrompt.includes("ClawMem startup context") ||
       event.systemPrompt.includes("<vault-session>");
+    if (bootstrapAlreadyPresent) {
+      bootstrapPending = false;
+      curatorPending = false;
+    }
+    const shouldBootstrap = bootstrapPending;
+    const shouldRunCurator = curatorPending;
+
+    const promptInput = hookInput(ctx, {
+      hook_event_name: "UserPromptSubmit",
+      prompt: event.prompt,
+    });
+    const sessionInput = hookInput(ctx, { hook_event_name: "SessionStart" });
+
+    const [surfaced, bootstrap, curator] = await Promise.all([
+      runHook("context-surfacing", promptInput, {
+        signal: ctx.signal,
+        timeoutMs: 12_000,
+      }),
+      shouldBootstrap
+        ? runHook("session-bootstrap", sessionInput, {
+            signal: ctx.signal,
+            timeoutMs: 12_000,
+          })
+        : undefined,
+      shouldRunCurator
+        ? runHook("curator-nudge", sessionInput, {
+            signal: ctx.signal,
+            timeoutMs: 8_000,
+          })
+        : undefined,
+    ]);
+
+    // Successful hooks are one-shot. Failed or cancelled hooks remain pending
+    // so a cancelled first turn does not permanently suppress bootstrap.
+    if (bootstrap?.ok) bootstrapPending = false;
+    if (curator?.ok) curatorPending = false;
 
     const context = compactContext([
-      bootstrapAlreadyPresent ? "" : bootstrapContext,
+      bootstrap ? hookContext(bootstrap) : "",
+      curator ? hookContext(curator) : "",
       hookContext(surfaced),
     ]);
-    bootstrapContext = "";
 
     if (!context) return;
     return {

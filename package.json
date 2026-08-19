@@ -1,6 +1,6 @@
 {
   "name": "pi-clawmem",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "ClawMem lifecycle hook adapter for Pi sessions.",
   "license": "MIT",
   "type": "module",

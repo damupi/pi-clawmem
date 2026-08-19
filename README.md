@@ -17,8 +17,8 @@ Pi's tool schema and system prompt smaller.
 
 | Pi event | ClawMem behavior |
 |---|---|
-| `session_start` | Health check, `session-bootstrap`, `curator-nudge` |
-| `before_agent_start` | Prompt-aware `context-surfacing` |
+| `session_start` | Health check; mark bootstrap pending for new sessions |
+| `before_agent_start` | Prompt-aware `context-surfacing`; run `session-bootstrap` and `curator-nudge` once when startup memory is not already present |
 | `session_before_compact` | `precompact-extract` |
 | `session_compact` | `postcompact-inject` |
 | `agent_settled` | `decision-extractor`, `handoff-generator`, `feedback-loop` |
@@ -83,8 +83,9 @@ Then reload Pi or start a new session.
 
 - Hook calls fail open: memory failures do not block Pi.
 - Injected context is capped at 24 KB / 400 lines.
-- Bootstrap injection is skipped when the harness already includes a
-  `ClawMem startup context` or `<vault-session>` block.
+- Bootstrap hooks are deferred until the first prompt and are not run when the
+  harness already includes a `ClawMem startup context` or `<vault-session>`
+  block. This avoids duplicate context and false-positive feedback logs.
 - Reloading an extension does not rerun session bootstrap or session-end
   embedding.
 - Extraction is queued at `agent_settled`, after retries, automatic compaction
