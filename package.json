@@ -1,15 +1,16 @@
 {
   "name": "pi-clawmem",
-  "version": "0.1.0",
-  "description": "Pi extension that wires ClawMem's on-device memory layer into pi's coding agent.",
+  "version": "0.2.0",
+  "description": "ClawMem lifecycle hook adapter for Pi sessions.",
   "license": "MIT",
   "type": "module",
+  "keywords": ["pi-package", "clawmem", "memory"],
   "pi": {
     "extensions": ["./src/index.ts"]
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",
-    "typebox": "*"
+    "@earendil-works/pi-tui": "*"
   },
   "dependencies": {}
 }

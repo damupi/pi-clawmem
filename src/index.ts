@@ -1,176 +1,197 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-// NOTE: some pi docs/forks use "@mariozechner/pi-coding-agent" instead —
-// check your installed package's actual scope and fix this import if needed.
-import { Type } from "typebox";
-import {
-  clawmemAdd,
-  clawmemBootstrapContext,
-  clawmemDoctor,
-  clawmemMineSession,
-  clawmemSearch,
-  toReadableText,
-} from "./clawmem.js";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { truncateHead } from "@earendil-works/pi-coding-agent";
+import { Text } from "@earendil-works/pi-tui";
+import { hookContext, runClawMem, runHook } from "./clawmem.js";
+
+const MAX_CONTEXT_BYTES = 24_000;
+const MAX_CONTEXT_LINES = 400;
+
+type SessionDetails = {
+  sessionId: string;
+  transcriptPath?: string;
+};
+
+function sessionDetails(ctx: ExtensionContext): SessionDetails {
+  return {
+    sessionId: ctx.sessionManager.getSessionId(),
+    transcriptPath: ctx.sessionManager.getSessionFile(),
+  };
+}
+
+function hookInput(ctx: ExtensionContext, extra: Record<string, string | undefined> = {}) {
+  const session = sessionDetails(ctx);
+  return {
+    session_id: session.sessionId,
+    transcript_path: session.transcriptPath,
+    ...extra,
+  };
+}
+
+function compactContext(parts: string[]): string {
+  const combined = parts.map((part) => part.trim()).filter(Boolean).join("\n\n");
+  if (!combined) return "";
+
+  const result = truncateHead(combined, {
+    maxBytes: MAX_CONTEXT_BYTES,
+    maxLines: MAX_CONTEXT_LINES,
+  });
+  return result.truncated
+    ? `${result.content}\n\n[ClawMem context truncated by pi-clawmem]`
+    : result.content;
+}
+
+async function runExtractors(ctx: ExtensionContext): Promise<void> {
+  const input = hookInput(ctx, { hook_event_name: "Stop" });
+  await Promise.allSettled([
+    runHook("decision-extractor", input, { timeoutMs: 45_000 }),
+    runHook("handoff-generator", input, { timeoutMs: 45_000 }),
+    runHook("feedback-loop", input, { timeoutMs: 45_000 }),
+  ]);
+}
 
 export default function (pi: ExtensionAPI) {
-  let bootstrapped = false;
+  let bootstrapContext = "";
+  let extractionInFlight: Promise<void> | undefined;
 
-  // Render clawmem-recall entries nicely in the TUI. appendEntry() entries
-  // don't participate in LLM context, so this is safe for potentially large
-  // multi-line search output (confirmed pattern from pi's own state-
-  // persistence example in extensions.md).
-  pi.registerEntryRenderer("clawmem-recall-result", (entry) => {
+  pi.registerEntryRenderer("clawmem-recall-result", (entry, _options, theme) => {
     const data = entry.data as { query: string; text: string };
+    const heading = theme.fg("accent", `ClawMem recall: "${data.query}"`);
+    return new Text(`${heading}\n\n${data.text}`, 0, 0);
+  });
+
+  pi.on("session_start", async (event, ctx) => {
+    bootstrapContext = "";
+
+    const health = await runClawMem(["status"], { timeoutMs: 8_000 });
+    ctx.ui.setStatus("clawmem", health.ok ? "memory: ok" : "memory: degraded");
+    if (!health.ok) {
+      ctx.ui.notify("ClawMem status check failed. Run /clawmem-doctor for details.", "warning");
+    }
+
+    // Reloading an existing session should not re-inject bootstrap context.
+    if (event.reason === "reload") return;
+
+    const input = hookInput(ctx, { hook_event_name: "SessionStart" });
+    const [bootstrap, curator] = await Promise.all([
+      runHook("session-bootstrap", input, { timeoutMs: 12_000 }),
+      runHook("curator-nudge", input, { timeoutMs: 8_000 }),
+    ]);
+    bootstrapContext = compactContext([hookContext(bootstrap), hookContext(curator)]);
+  });
+
+  pi.on("before_agent_start", async (event, ctx) => {
+    const surfaced = await runHook(
+      "context-surfacing",
+      hookInput(ctx, {
+        hook_event_name: "UserPromptSubmit",
+        prompt: event.prompt,
+      }),
+      { signal: ctx.signal, timeoutMs: 12_000 },
+    );
+
+    // Some harnesses already inject bootstrap memory into the system prompt.
+    // Keep prompt-aware surfacing, but avoid duplicating that bootstrap block.
+    const bootstrapAlreadyPresent =
+      event.systemPrompt.includes("ClawMem startup context") ||
+      event.systemPrompt.includes("<vault-session>");
+
+    const context = compactContext([
+      bootstrapAlreadyPresent ? "" : bootstrapContext,
+      hookContext(surfaced),
+    ]);
+    bootstrapContext = "";
+
+    if (!context) return;
     return {
-      lines: [`ClawMem recall: "${data.query}"`, "", ...data.text.split("\n")],
+      message: {
+        customType: "clawmem-context",
+        content: context,
+        display: false,
+      },
     };
   });
 
-  // --- Tier 1: hooks (automatic context flow) -----------------------------
+  pi.on("session_before_compact", async (event, ctx) => {
+    await runHook(
+      "precompact-extract",
+      hookInput(ctx, { hook_event_name: "PreCompact" }),
+      { signal: event.signal, timeoutMs: 30_000 },
+    );
+  });
 
-  pi.on("session_start", async (_event, ctx) => {
-    bootstrapped = false;
+  pi.on("session_compact", async (_event, ctx) => {
+    const result = await runHook(
+      "postcompact-inject",
+      hookInput(ctx, { hook_event_name: "SessionStart" }),
+      { timeoutMs: 12_000 },
+    );
+    const context = compactContext([hookContext(result)]);
+    if (!context) return;
 
-    const health = await clawmemDoctor(pi);
-    if (!health.ok) {
-      ctx.ui.notify(
-        "ClawMem doctor check failed — memory features may be degraded. Run `clawmem doctor` in a terminal.",
-        "warning",
-      );
+    const message = {
+      customType: "clawmem-postcompact",
+      content: context,
+      display: false,
+    };
+
+    if (ctx.isIdle()) {
+      pi.sendMessage(message);
     } else {
-      ctx.ui.setStatus("clawmem", "memory: ok");
+      pi.sendMessage(message, { deliverAs: "steer" });
     }
   });
 
-  // Fired after the user submits a prompt, before the agent loop starts.
-  // Bootstrap context on turn 1 of a session, then per-turn recall after
-  // that. Confirmed return shape: { message: { customType, content, display } }
-  // — a single object, not an array, and not a mutation of event.messages.
-  pi.on("before_agent_start", async (event, _ctx) => {
-    if (!bootstrapped) {
-      bootstrapped = true;
-      const boot = await clawmemBootstrapContext(pi);
-      const text = toReadableText(boot);
-      if (boot.ok && text) {
-        return {
-          message: {
-            customType: "clawmem-bootstrap",
-            content: `<clawmem-bootstrap>\n${text}\n</clawmem-bootstrap>`,
-            display: true,
-          },
-        };
-      }
-      return;
-    }
+  // agent_settled maps more closely to Claude Code's Stop hook than agent_end:
+  // retries, compaction retries and queued continuations have finished.
+  pi.on("agent_settled", (_event, ctx) => {
+    const previous = extractionInFlight ?? Promise.resolve();
+    const current = previous.then(() => runExtractors(ctx));
+    extractionInFlight = current;
+    void current.finally(() => {
+      if (extractionInFlight === current) extractionInFlight = undefined;
+    });
+  });
 
-    const hits = await clawmemSearch(pi, event.prompt);
-    const text = toReadableText(hits);
-    if (hits.ok && text) {
-      return {
-        message: {
-          customType: "clawmem-recall",
-          content: `<clawmem-context>\n${text}\n</clawmem-context>`,
-          display: true,
-        },
-      };
+  pi.on("session_shutdown", async (event, ctx) => {
+    ctx.ui.setStatus("clawmem", undefined);
+    if (extractionInFlight) await extractionInFlight;
+
+    // Session replacement and reload should remain fast. The next session can
+    // retrieve freshly extracted facts through FTS before they are embedded.
+    if (event.reason === "quit") {
+      await runClawMem(["update", "--embed"], { timeoutMs: 60_000 });
     }
   });
-
-  // Fired after each turn completes. Mine the transcript for
-  // decisions/preferences/milestones, mirroring ClawMem's own observer.
-  // NOTE: ctx.sessionManager.getSessionFile() is referenced in pi's docs in
-  // a *command* context; its availability inside a plain event handler like
-  // agent_end isn't something I could confirm — wrapped defensively.
-  pi.on("agent_end", async (_event, ctx) => {
-    let sessionFile: string | undefined;
-    try {
-      sessionFile = (ctx.sessionManager as { getSessionFile?: () => string })
-        .getSessionFile?.();
-    } catch {
-      // fall through with sessionFile undefined; clawmemMineSession handles that
-    }
-    await clawmemMineSession(pi, sessionFile);
-  });
-
-  // --- Tier 2: explicit tools (mirrors ClawMem's MCP tools) ---------------
-
-  pi.registerTool({
-    name: "clawmem_search",
-    label: "ClawMem Search",
-    description:
-      "Hybrid BM25 + vector + graph search over the ClawMem vault (notes, decisions, past sessions).",
-    promptSnippet: "Search ClawMem's memory vault for relevant notes or past decisions",
-    promptGuidelines: [
-      "Use clawmem_search when the user references something they may have decided or noted before, and it isn't already in context.",
-    ],
-    parameters: Type.Object({
-      query: Type.String({ description: "Natural-language search query" }),
-    }),
-    async execute(_toolCallId, params, signal) {
-      const result = await clawmemSearch(pi, params.query, signal);
-      if (!result.ok) {
-        throw new Error(`clawmem search failed: ${result.stderr || "unknown error"}`);
-      }
-      return {
-        content: [{ type: "text", text: toReadableText(result) || "No matches found." }],
-        details: { query: params.query },
-      };
-    },
-  });
-
-  pi.registerTool({
-    name: "clawmem_store",
-    label: "ClawMem Store",
-    description:
-      "Persist a decision, preference, or milestone to the ClawMem vault so future sessions (in pi or other agents) can recall it.",
-    promptSnippet: "Store a durable fact/decision/preference in ClawMem",
-    promptGuidelines: [
-      "Use clawmem_store when the user makes an explicit decision or states a durable preference worth remembering across sessions.",
-    ],
-    parameters: Type.Object({
-      text: Type.String({ description: "The fact, decision, or preference to store" }),
-    }),
-    async execute(_toolCallId, params, signal) {
-      const result = await clawmemAdd(pi, params.text, signal);
-      if (!result.ok) {
-        throw new Error(`clawmem add failed: ${result.stderr || "unknown error"}`);
-      }
-      return {
-        content: [{ type: "text", text: "Stored in ClawMem." }],
-        details: { text: params.text },
-      };
-    },
-  });
-
-  // --- Manual controls -----------------------------------------------------
 
   pi.registerCommand("clawmem-doctor", {
-    description: "Run ClawMem's health check and show the result",
+    description: "Run ClawMem's health check",
     handler: async (_args, ctx) => {
-      const health = await clawmemDoctor(pi);
+      const result = await runClawMem(["doctor"], { timeoutMs: 30_000 });
       ctx.ui.notify(
-        health.ok ? "ClawMem: healthy" : `ClawMem: ${health.stderr || "check failed"}`,
-        health.ok ? "info" : "error",
+        result.ok ? "ClawMem: healthy" : `ClawMem: ${result.stderr || "doctor failed"}`,
+        result.ok ? "info" : "error",
       );
     },
   });
 
   pi.registerCommand("clawmem-recall", {
-    description: "Manually search the ClawMem vault: /clawmem-recall <query>",
+    description: "Search ClawMem: /clawmem-recall <query>",
     handler: async (args, ctx) => {
       const query = args.trim();
       if (!query) {
         ctx.ui.notify("Usage: /clawmem-recall <query>", "warning");
         return;
       }
-      const result = await clawmemSearch(pi, query);
+
+      const result = await runClawMem(["query", query, "-n", "8"], { timeoutMs: 45_000 });
       if (!result.ok) {
-        ctx.ui.notify(`ClawMem search failed: ${result.stderr || "unknown error"}`, "error");
+        ctx.ui.notify(`ClawMem query failed: ${result.stderr || "unknown error"}`, "error");
         return;
       }
-      const text = toReadableText(result) || "No matches found.";
-      // appendEntry keeps potentially long multi-line results out of both
-      // the LLM context and the transient notify popup.
-      pi.appendEntry("clawmem-recall-result", { query, text });
+      pi.appendEntry("clawmem-recall-result", {
+        query,
+        text: result.stdout.trim() || "No matches found.",
+      });
     },
   });
 }

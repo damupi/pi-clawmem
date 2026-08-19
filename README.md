@@ -1,102 +1,94 @@
 # pi-clawmem
 
-A [pi](https://pi.dev) extension that wires [ClawMem](https://github.com/yoloshii/ClawMem)'s
-on-device memory layer into pi's coding agent, since pi has no native MCP
-client and ClawMem's primary interface elsewhere is an MCP server + hooks.
+A lightweight [Pi](https://pi.dev) extension that maps Pi lifecycle events to
+ClawMem's existing hook runner.
 
-It mirrors ClawMem's two-tier design natively in pi:
+It complements Pi's ClawMem MCP connection:
 
-- **Hooks tier** (`session_start`, `before_agent_start`, `agent_end`):
-  - Runs `clawmem doctor` at session start and warns if the memory backend
-    is unhealthy.
-  - On the *first* turn of a session, injects ClawMem's bootstrap context
-    (profile, latest handoff, recent decisions, stale notes).
-  - On every subsequent turn, runs `clawmem search <prompt>` and injects
-    relevant hits before the agent responds (context-surfacing).
-  - After each prompt finishes, runs `clawmem mine --synthesize` against the
-    session file so decisions/preferences/milestones get captured, mirroring
-    ClawMem's local-observer capture behavior.
-- **Tools tier** (`pi.registerTool`): `clawmem_search` and `clawmem_store`,
-  callable directly by the model, mirroring ClawMem's MCP tools.
-- **Manual commands**: `/clawmem-doctor`, `/clawmem-recall <query>`.
+- **This extension** handles automatic context surfacing, capture, compaction
+  safety and session-end embedding.
+- **The ClawMem MCP server** provides explicit search, retrieval, lifecycle and
+  diary tools to the model.
 
-## Prerequisites
+The extension deliberately does not register duplicate memory tools, keeping
+Pi's tool schema and system prompt smaller.
 
-- `clawmem` CLI installed and on `PATH` (`bun add -g clawmem` or
-  `npm install -g clawmem`), with a vault already bootstrapped:
-  `clawmem bootstrap ~/notes --name notes`.
-- ClawMem's background services (watcher, embed timer, llama-server) running
-  per its own docs — this extension only shells out to the CLI, it does not
-  manage ClawMem's daemons.
+## Lifecycle mapping
 
-## ⚠️ Verify before relying on this
+| Pi event | ClawMem behavior |
+|---|---|
+| `session_start` | Health check, `session-bootstrap`, `curator-nudge` |
+| `before_agent_start` | Prompt-aware `context-surfacing` |
+| `session_before_compact` | `precompact-extract` |
+| `session_compact` | `postcompact-inject` |
+| `agent_settled` | `decision-extractor`, `handoff-generator`, `feedback-loop` |
+| `session_shutdown` | Await pending extraction; on quit, run `clawmem update --embed` |
 
-**ClawMem side** — two CLI calls in `src/clawmem.ts` are best-guess, not
-confirmed against ClawMem's current `--help` output:
+Pi's session JSONL format uses `{type: "message", message: {role, content}}`,
+which ClawMem's transcript parser already accepts.
 
-- `clawmem context --bootstrap --json` (used for session bootstrap)
-- `--json` flag support on `status`/`search` across all ClawMem versions
+## Requirements
 
-Run `clawmem --help` and `clawmem search --help` against your installed
-version and adjust the argv arrays in `src/clawmem.ts` if they differ.
-`doctor`, `status`, `search`, and `mine --synthesize` (without `--json`) are
-confirmed from ClawMem's own README/CLAUDE.md. The wrapper now tries
-`JSON.parse` on stdout and only pretty-prints if it succeeds, so raw
-markdown/plain-text output from `clawmem search` won't get mangled if the
-`--json` flag turns out not to apply cleanly.
+- Pi with the `@earendil-works/pi-coding-agent` extension API
+- The `clawmem` CLI installed and available on `PATH`
+- An initialized ClawMem vault
 
-**pi side** — checked against pi's actual `extensions.md`, with two
-remaining unknowns:
-
-- The import scope: docs show both `@earendil-works/pi-coding-agent` and
-  `@mariozechner/pi-coding-agent` depending on the doc mirror/version.
-  Check your installed package.
-- `ctx.sessionManager.getSessionFile()` appears in pi's docs in a *command*
-  handler example; whether it's available inside the `agent_end` event
-  handler (rather than a registered command) isn't something I could
-  confirm, so the call is wrapped in a try/catch and falls back to running
-  `clawmem mine` without `--session`.
-
-Confirmed and used as documented: `session_start`, `before_agent_start`
-(single `{ message: { customType, content, display } }` return, not an
-array), `agent_end`, `pi.registerTool`, `pi.registerCommand`,
-`pi.appendEntry` + `pi.registerEntryRenderer`, and `ctx.ui.notify` /
-`ctx.ui.setStatus`. There is **no** `ctx.ui.write` or `ctx.logger.info` in
-pi's docs — an earlier draft of this extension used those, and they don't
-exist; multi-line recall output goes through `appendEntry` instead.
-
-## Install
-
-Local testing:
+Check the backend with:
 
 ```bash
-cp -r pi-clawmem ~/.pi/agent/extensions/pi-clawmem
-cd ~/.pi/agent/extensions/pi-clawmem && npm install
-pi   # auto-discovered; use /reload after edits
+clawmem doctor
 ```
 
-Quick one-off test without copying:
+## Isolated test
+
+From a checkout of this repository:
 
 ```bash
-pi -e ./src/index.ts
+pi --no-extensions -e ./src/index.ts
 ```
 
-Share as a pi package once verified:
+Or pass the package directory:
 
 ```bash
-pi install git:github.com/you/pi-clawmem
+pi --no-extensions -e /absolute/path/to/pi-clawmem
 ```
 
-## Notes / things to harden before real use
+`--no-extensions` disables normal extension discovery, while the explicit `-e`
+path still loads this extension.
 
-- `before_agent_start` truncation: `clawmem search` output isn't truncated
-  before injection — pipe it through pi's `truncateHead`/`truncateTail`
-  utilities if vault hits can be large (see pi's extension docs, "Output
-  Truncation").
-- Currently every turn after the first calls `clawmem search`, which adds
-  latency to every prompt. Consider debouncing, caching, or only searching
-  when the prompt looks like a question/reference rather than an
-  instruction.
-- `agent_end` mining runs synchronously in the event handler; for long
-  transcripts you may want to fire-and-forget it instead of blocking the
-  next turn.
+Inside the test session:
+
+1. Confirm the footer shows `memory: ok`.
+2. Run `/clawmem-doctor`.
+3. Ask about a known prior decision to test context surfacing.
+4. State a durable preference, finish the turn, then verify it with
+   `clawmem diary read` or a later session.
+5. Optionally run `/compact` to test pre/post-compaction hooks.
+
+## Install after testing
+
+```bash
+pi install git:github.com/damupi/pi-clawmem
+```
+
+Then reload Pi or start a new session.
+
+## Commands
+
+- `/clawmem-doctor` – run the ClawMem health check
+- `/clawmem-recall <query>` – run a manual hybrid ClawMem query without adding
+  another model-callable tool
+
+## Design notes
+
+- Hook calls fail open: memory failures do not block Pi.
+- Injected context is capped at 24 KB / 400 lines.
+- Bootstrap injection is skipped when the harness already includes a
+  `ClawMem startup context` or `<vault-session>` block.
+- Reloading an extension does not rerun session bootstrap or session-end
+  embedding.
+- Extraction is queued at `agent_settled`, after retries, automatic compaction
+  and queued continuations have completed. It is eventually consistent and does
+  not delay the next prompt.
+- Session replacement stays fast; embedding runs on final quit. Fresh facts are
+  still available through FTS before embedding.
